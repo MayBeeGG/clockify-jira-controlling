@@ -1,6 +1,6 @@
 # Clockify × Jira Controlling
 
-Turn Clockify time entries and Jira original estimates into an Excel workbook and a PDF report. Compare estimated and tracked hours by task, see project totals and time by person, and retain manual task notes and estimate overrides across refreshes.
+Turn Clockify time entries, Jira original estimates, and Jira labels into an Excel workbook and a PDF report. Compare estimated and tracked hours by task, see totals by Clockify project, person, and Jira label, and retain Excel notes and estimate overrides across refreshes.
 
 ## Requirements
 
@@ -81,28 +81,28 @@ The first run builds `Clockify_Controlling.xlsx` from scratch and writes `Clocki
 
 The workbook contains:
 
-- **Dashboard:** tasks, Jira original estimates, tracked and remaining hours, match status, and top contributor per task.
+- **Dashboard:** tasks, Jira original estimates and labels, tracked and remaining hours, match status, top contributor per task, and project totals.
 - **People:** tracked, billable, and non-billable time per person, plus task details.
+- **Jira Labels:** tracked time allocated equally across the labels on each matched issue. A two-hour task with two labels contributes one hour to each. Unmatched, ambiguous, and unlabeled time appears under **(No Jira label)**.
 - **Time entries:** individual time entries, including dates and descriptions.
 
-The PDF summarizes projects, tasks, and people. Its task difference is **tracked hours minus Jira original estimate**: a positive number means an overrun. The PDF comparison always uses the Jira estimate, even when the workbook has a manual override.
+The PDF summarizes projects, tasks, people, and Jira labels. Its task difference is **tracked hours minus Jira original estimate**: a positive number means an overrun. The PDF comparison always uses the Jira estimate, even when the workbook has a manual override.
 
 ## Which Excel edits survive a refresh?
 
-Use the two designated Dashboard columns:
+Enter text directly into the workbook's designated fields:
 
 | Edit | Preserved? | Behavior |
 | --- | --- | --- |
 | **I — Priority / note** cell text | Yes | Restored for the same Clockify project ID and task ID |
 | **L — Estimate override (h)** numeric value | Yes | Restored for the same IDs; takes precedence in workbook remaining-hours calculations |
+| **Notes** on project totals, People totals, Jira Labels, and Time entries | Yes | Restored for the same Clockify project, user, entry, or Jira label |
 | Excel cell comments or threaded comments on generated table rows | No | The generated rows are deleted and rebuilt |
 | Other edits inside generated task, people, or time-entry tables | No | Replaced by fresh data and formulas |
 
-**Type your note directly into the Priority / note cell; using Excel's “New Comment” or “New Note” feature is different and is not preserved on regenerated rows.** Save and close the workbook before refreshing. Only saved values in the workbook being refreshed can be read.
+Save and close the workbook before refreshing. The script reads saved cell values from the workbook being refreshed.
 
-Before rebuilding the tables, the script reads the two manual columns and stores their values under `(project ID, task ID)`. It then restores them onto the matching task rows. Sorting or renaming a task does not break this mapping as long as the IDs remain the same. Do not edit the hidden ID columns or move/rename the generated sheets and columns.
-
-Deleting and recreating a Clockify task gives it a new ID, so its old note will not follow. If a task is absent from a refreshed report, its manual values are not retained in a separate history store. Keep private workbook backups if those notes matter. Changing `--workbook` to a new file starts with no saved manual values. Notes and overrides are stored in the workbook, not uploaded to Clockify or Jira, and are not included as note fields in the PDF.
+Notes and overrides are stored in the workbook so they return when a row reappears in a later refresh. Clockify records are matched by ID, and Jira labels are matched by name. Clearing a visible note and saving the workbook removes it from future refreshes. Changing `--workbook` to a new file starts with empty notes and overrides.
 
 ## Direct Python usage
 

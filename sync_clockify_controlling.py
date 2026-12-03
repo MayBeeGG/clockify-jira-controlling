@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Refresh Clockify tracked time and Jira original estimates without storing keys in the workbook."""
+"""Refresh Clockify tracked time, Jira estimates, and Jira label totals."""
 
 from __future__ import annotations
 
@@ -37,6 +37,8 @@ BLUE = "2F6FA3"
 PALE = "EEF5FB"
 LIGHT = "F7FAFD"
 TEXT = "263746"
+NO_LABEL = "(No Jira label)"
+SAVED_NOTES = "_Saved notes"
 
 
 def load_env(path: Path) -> None:
@@ -104,7 +106,7 @@ def jira_issues(base: str, email: str, token: str, project_key: str = ""):
         raise RuntimeError(f"Jira connection failed: {exc.reason}") from exc
     jql_key = project_key.replace('\\', '\\\\').replace('"', '\\"')
     payload = {"jql": f'project = "{jql_key}"' if project_key else "",
-               "fields": ["summary", "timeoriginalestimate"],
+               "fields": ["summary", "timeoriginalestimate", "labels"],
                "maxResults": 100}
     issues = []
     seen_tokens = set()
@@ -149,17 +151,20 @@ def jira_matches(issues):
     return matches
 
 
-def jira_estimate(task_name: str, matches):
+def jira_task_details(task_name: str, matches):
     name = " ".join(task_name.split()).casefold()
     found = matches.get(name, []) if name else []
     if not found:
-        return None, "No Jira match"
+        return None, "No Jira match", ()
     if len(found) > 1:
-        return None, "Ambiguous: " + ", ".join(sorted(issue["key"] for issue in found))
+        return None, "Ambiguous: " + ", ".join(sorted(issue["key"] for issue in found)), ()
     issue = found[0]
-    seconds = (issue.get("fields") or {}).get("timeoriginalestimate")
+    fields = issue.get("fields") or {}
+    seconds = fields.get("timeoriginalestimate")
+    labels = sorted(set(fields.get("labels") or ()))
     return (float(seconds) / 3600 if seconds is not None else None,
-            issue["key"] if seconds is not None else issue["key"] + " (no estimate)")
+            issue["key"] if seconds is not None else issue["key"] + " (no estimate)",
+            labels)
 
 
 def month_windows(first: date, last: date):
@@ -222,15 +227,68 @@ def entry_hours(item):
     return duration_hours(value)
 
 
-def old_manual(ws):
-    saved = {}
+def save_note(notes, key, value, override=None):
+    if value not in (None, "") or override is not None:
+        notes[key] = (value, override)
+    else:
+        notes.pop(key, None)
+
+
+def existing_notes(wb, ws, people_ws, raw, labels_ws):
+    notes = {}
+    if SAVED_NOTES in wb:
+        for section, record_id, task_id, note, override in wb[SAVED_NOTES].iter_rows(
+                min_row=2, max_col=5, values_only=True):
+            notes[section, record_id or "", task_id or ""] = (note, override)
+
     ids_at_right = ws["M7"].value == "Task ID"
-    for row in ws.iter_rows(min_row=8, values_only=True):
-        task_id = row[12] if ids_at_right and len(row) > 13 else row[9]
-        project_id = row[13] if ids_at_right and len(row) > 13 else row[10]
-        if task_id or project_id:
-            saved[(str(project_id or ""), str(task_id or ""))] = (row[8], row[11])
-    return saved
+    project_summary = False
+    for row in ws.iter_rows(min_row=8, max_col=14, values_only=True):
+        if row[:3] == ("Project", "Tracked (h)", "Notes"):
+            project_summary = True
+            continue
+        if project_summary and row[0]:
+            save_note(notes, ("project", str(row[9] or ""), ""), row[2])
+            continue
+        task_id, project_id = row[12:14] if ids_at_right else row[9:11]
+        if task_id or project_id or (row[0] and isinstance(row[3], (int, float))):
+            save_note(notes, ("task", str(project_id or ""), str(task_id or "")), row[8], row[11])
+
+    for sheet, section, header_row, id_col, note_col in (
+        (people_ws, "person", 7, 9, 8),
+        (raw, "entry", 1, 13, 9),
+        (labels_ws, "label", 4, 1, 3),
+    ):
+        if sheet.cell(header_row, note_col).value != "Notes":
+            continue
+        for row in sheet.iter_rows(min_row=header_row + 1, max_col=max(id_col, note_col),
+                                   values_only=True):
+            record_id = row[id_col - 1]
+            if record_id is not None:
+                save_note(notes, (section, str(record_id), ""), row[note_col - 1])
+    return notes
+
+
+def note_cell(ws, row, col, value):
+    cell = ws.cell(row, col, value)
+    if isinstance(value, str):
+        cell.data_type = "s"
+    cell.fill = PatternFill("solid", fgColor="FFF3D8")
+    cell.font = Font(name="Arial", size=10, color=NAVY)
+    cell.alignment = Alignment(vertical="center", wrap_text=True)
+
+
+def archive_notes(wb, notes):
+    ws = wb[SAVED_NOTES] if SAVED_NOTES in wb else wb.create_sheet(SAVED_NOTES)
+    ws.delete_rows(1, ws.max_row)
+    ws.append(["Section", "Record ID", "Task ID", "Notes", "Estimate override (h)"])
+    for key, (note, override) in sorted(notes.items()):
+        ws.append([*key, note, override])
+        for col in (2, 3, 4):
+            cell = ws.cell(ws.max_row, col)
+            if isinstance(cell.value, str):
+                cell.data_type = "s"
+    ws.sheet_state = "hidden"
 
 
 def table_header(ws, row: int, labels: list[str]) -> None:
@@ -283,7 +341,8 @@ def refresh(workbook_path: Path, projects, tasks, users, entries, jira_issues_li
     people_ws = wb["People"] if "People" in wb else wb.create_sheet("People", 1)
     if wb.sheetnames.index("People") != 1:
         wb.move_sheet(people_ws, offset=1 - wb.sheetnames.index("People"))
-    manual = old_manual(ws)
+    labels_ws = wb["Jira Labels"] if "Jira Labels" in wb else wb.create_sheet("Jira Labels", 2)
+    notes = existing_notes(wb, ws, people_ws, raw, labels_ws)
     project_names = {str(p["id"]): p.get("name") or "Unnamed project" for p in projects}
     task_map = {(str(t.get("projectId") or ""), str(t["id"])): t for t in tasks}
     matches = jira_matches(jira_issues_list)
@@ -296,6 +355,7 @@ def refresh(workbook_path: Path, projects, tasks, users, entries, jira_issues_li
     person_projects = defaultdict(lambda: defaultdict(float))
     person_tasks = defaultdict(float)
     project_hours = defaultdict(float)
+    reported_task_names = {}
     raw_rows = []
     for item in entries:
         pid = str(item.get("projectId") or "")
@@ -316,16 +376,25 @@ def refresh(workbook_path: Path, projects, tasks, users, entries, jira_issues_li
         interval = item.get("timeInterval") or {}
         project = item.get("projectName") or project_names.get(pid) or "No project"
         task_name = item.get("taskName") or task_map.get((pid, tid), {}).get("name") or "No task"
-        raw_rows.append([item.get("id"), interval.get("start") or item.get("start"),
+        if tid and item.get("taskName"):
+            reported_task_names.setdefault((pid, tid), item["taskName"])
+        raw_rows.append([item.get("id") or item.get("_id"), interval.get("start") or item.get("start"),
                          interval.get("end") or item.get("end"), project, task_name,
                          person, amount, bool(item.get("billable")),
                          item.get("description") or "", pid, tid])
 
     rows = []
+    label_hours = defaultdict(float)
     for pid, tid in set(task_map) | set(hours):
+        key = (pid, tid)
         task = task_map.get((pid, tid), {})
-        priority, override = manual.get((pid, tid), (None, None))
-        estimate, jira_match = jira_estimate(task.get("name") or "", matches)
+        task_name = task.get("name") or reported_task_names.get(key) or ""
+        priority, override = notes.get(("task", pid, tid), (None, None))
+        estimate, jira_match, labels = jira_task_details(task_name, matches)
+        tracked = hours.get(key, 0)
+        if tracked:
+            for label in labels or (NO_LABEL,):
+                label_hours[label] += tracked / (len(labels) or 1)
         if override is not None and not isinstance(override, (int, float)):
             raise RuntimeError(f"Estimate override for task {tid} must be a number")
         contributions = task_user_hours[(pid, tid)]
@@ -335,9 +404,9 @@ def refresh(workbook_path: Path, projects, tasks, users, entries, jira_issues_li
             leaders = sorted(user_names[uid] for uid, value in contributions.items()
                              if abs(value - maximum) < 1e-8)
             top_name = ("Tie: " if len(leaders) > 1 else "") + ", ".join(leaders)
-        rows.append([project_names.get(pid, "No project"), task.get("name") or "No task",
-                     estimate, hours.get((pid, tid), 0), None, task.get("status") or "",
-                     None, top_name, priority, tid, pid, override, jira_match])
+        rows.append([project_names.get(pid, "No project"), task_name or "No task",
+                     estimate, tracked, None, task.get("status") or "",
+                     None, top_name, priority, tid, pid, override, jira_match, labels])
     rows.sort(key=lambda r: (str(r[0]).lower(), str(r[1]).lower(), r[9]))
     total_hours = sum(person_hours.values())
     people_rows = []
@@ -347,14 +416,17 @@ def refresh(workbook_path: Path, projects, tasks, users, entries, jira_issues_li
                             person_entries[uid],
                             sum(value > 0 for value in person_projects[uid].values()), uid])
     people_rows.sort(key=lambda r: (-r[1], r[0].lower(), r[7]))
-    project_rows = sorted([(project_names.get(pid, "No project"), value) for pid, value in project_hours.items()],
-                          key=lambda r: (-r[1], r[0].lower()))
+    project_rows = sorted([(project_names.get(pid, "No project"), value, pid)
+                           for pid, value in project_hours.items()],
+                          key=lambda r: (-r[1], r[0].lower(), r[2]))
+    label_rows = sorted(label_hours.items(), key=lambda r: (-r[1], r[0].casefold(), r[0]))
     person_task_rows = sorted([(user_names[uid], project_names.get(pid, "No project"),
-                                task_map.get((pid, tid), {}).get("name") or "No task", value)
+                                task_map.get((pid, tid), {}).get("name")
+                                or reported_task_names.get((pid, tid)) or "No task", value)
                                for (uid, pid, tid), value in person_tasks.items()],
                               key=lambda r: (r[0].lower(), -r[3], r[1].lower(), r[2].lower()))
 
-    for sheet, first in ((ws, 8), (people_ws, 8), (raw, 2)):
+    for sheet, first in ((ws, 8), (people_ws, 8), (raw, 2), (labels_ws, 5)):
         if sheet.max_row >= first:
             sheet.delete_rows(first, sheet.max_row - first + 1)
         sheet._charts.clear()
@@ -384,7 +456,7 @@ def refresh(workbook_path: Path, projects, tasks, users, entries, jira_issues_li
     table_header(ws, 7, ["Project", "Task", "Jira original estimate (h)", "Tracked (h)",
                          "Remaining (h)", "Status", "Result", "Top contributor",
                          "Priority / note", "", "", "Estimate override (h)",
-                         "Task ID", "Project ID", "Jira match"])
+                         "Task ID", "Project ID", "Jira match", "Jira labels"])
     for idx, values in enumerate(rows, 8):
         for col, value in enumerate(values[:9], 1):
             cell = ws.cell(idx, col, value)
@@ -395,6 +467,7 @@ def refresh(workbook_path: Path, projects, tasks, users, entries, jira_issues_li
         ws.cell(idx, 13, values[9])
         ws.cell(idx, 14, values[10])
         ws.cell(idx, 15, values[12])
+        ws.cell(idx, 16, ", ".join(values[13])).data_type = "s"
         ws.row_dimensions[idx].height = 23
         ws.cell(idx, 5, f'=IF(COUNT(L{idx})>0,L{idx}-D{idx},IF(COUNT(C{idx})>0,C{idx}-D{idx},""))')
         ws.cell(idx, 7, f'=IF(OR(M{idx}="",N{idx}=""),"Unassigned time",IF(COUNT(C{idx})+COUNT(L{idx})=0,"Estimate not set",IF(E{idx}<0,"Overrun",IF(F{idx}="DONE","Done",IF(D{idx}=0,"Not started","On track")))))')
@@ -405,9 +478,9 @@ def refresh(workbook_path: Path, projects, tasks, users, entries, jira_issues_li
             ws.row_dimensions[idx].height = 34
         for col in (3, 4, 5, 12):
             ws.cell(idx, col).number_format = "0.00"
-        for col in (9, 12):
-            ws.cell(idx, col).fill = PatternFill("solid", fgColor="FFF3D8")
-            ws.cell(idx, col).font = Font(name="Arial", size=10, color=NAVY)
+        note_cell(ws, idx, 9, values[8])
+        ws.cell(idx, 12).fill = PatternFill("solid", fgColor="FFF3D8")
+        ws.cell(idx, 12).font = Font(name="Arial", size=10, color=NAVY)
     ws.column_dimensions["H"].width = 31
     ws.column_dimensions["J"].hidden = True
     ws.column_dimensions["K"].hidden = True
@@ -416,14 +489,17 @@ def refresh(workbook_path: Path, projects, tasks, users, entries, jira_issues_li
     ws.column_dimensions["L"].width = 22
     ws.column_dimensions["C"].width = 25
     ws.column_dimensions["O"].width = 29
+    ws.column_dimensions["P"].width = 40
     ws.freeze_panes = "C8"
-    ws.auto_filter.ref = f"A7:O{last_row}"
+    ws.auto_filter.ref = f"A7:P{last_row}"
     project_header = last_row + 4
     ws.cell(project_header, 1, "Hours by project").font = Font(name="Arial", size=13, bold=True, color=NAVY)
-    table_header(ws, project_header + 2, ["Project", "Tracked (h)"])
-    for idx, values in enumerate(project_rows, project_header + 3):
-        ws.cell(idx, 1, values[0])
-        ws.cell(idx, 2, values[1]).number_format = "0.00"
+    table_header(ws, project_header + 2, ["Project", "Tracked (h)", "Notes"])
+    for idx, (name, value, pid) in enumerate(project_rows, project_header + 3):
+        ws.cell(idx, 1, name)
+        ws.cell(idx, 2, value).number_format = "0.00"
+        ws.cell(idx, 10, pid)
+        note_cell(ws, idx, 3, notes.get(("project", pid, ""), (None, None))[0])
     add_bar_chart(ws, "Tracked hours by project", 1, 2,
                   project_header + 2, project_header + 2 + len(project_rows),
                   f"D{project_header + 1}")
@@ -445,8 +521,7 @@ def refresh(workbook_path: Path, projects, tasks, users, entries, jira_issues_li
         people_ws[cell].number_format = "0" if cell == "E5" else "0.00"
     table_header(people_ws, 7, ["Person", "Tracked (h)", "Billable (h)",
                                 "Non-billable (h)", "Share", "Entries",
-                                "Projects"])
-    people_ws["H7"] = None
+                                "Projects", "Notes", "User ID"])
     for idx, values in enumerate(people_rows, 8):
         for col, value in enumerate(values[:7], 1):
             cell = people_ws.cell(idx, col, value)
@@ -457,6 +532,9 @@ def refresh(workbook_path: Path, projects, tasks, users, entries, jira_issues_li
         people_ws.cell(idx, 7).alignment = Alignment(horizontal="right", vertical="center")
         for col in (2, 3, 4):
             people_ws.cell(idx, col).number_format = "0.00"
+        uid = values[7]
+        note_cell(people_ws, idx, 8, notes.get(("person", uid, ""), (None, None))[0])
+        people_ws.cell(idx, 9, uid)
         people_ws.row_dimensions[idx].height = 23
     people_ws.column_dimensions["A"].width = 28
     people_ws.column_dimensions["B"].width = 17
@@ -466,9 +544,10 @@ def refresh(workbook_path: Path, projects, tasks, users, entries, jira_issues_li
     people_ws.column_dimensions["F"].width = 12
     people_ws.column_dimensions["G"].width = 14
     people_ws.column_dimensions["H"].hidden = False
-    people_ws.column_dimensions["H"].width = 3
+    people_ws.column_dimensions["H"].width = 36
+    people_ws.column_dimensions["I"].hidden = True
     people_ws.freeze_panes = "B8"
-    people_ws.auto_filter.ref = f"A7:G{last_person}"
+    people_ws.auto_filter.ref = f"A7:I{last_person}"
     add_bar_chart(people_ws, "Tracked hours by person", 1, 2, 7,
                   7 + len(people_rows), "J7")
     detail_row = max(last_person + 4, 19)
@@ -482,7 +561,7 @@ def refresh(workbook_path: Path, projects, tasks, users, entries, jira_issues_li
     for col in range(9, 16):
         raw.cell(1, col).value = None
     table_header(raw, 1, ["Start", "End", "Project", "Task", "Person",
-                          "Hours", "Billable", "Description"])
+                          "Hours", "Billable", "Description", "Notes"])
     raw["M1"], raw["N1"], raw["O1"] = "Entry ID", "Project ID", "Task ID"
     for idx, values in enumerate(raw_rows, 2):
         visible = values[1:9]
@@ -491,16 +570,32 @@ def refresh(workbook_path: Path, projects, tasks, users, entries, jira_issues_li
             cell.font = Font(name="Arial", size=10, color=TEXT)
             cell.fill = PatternFill("solid", fgColor="FFFFFF" if idx % 2 == 0 else LIGHT)
         raw.cell(idx, 6).number_format = "0.00"
+        note_cell(raw, idx, 9, notes.get(("entry", str(values[0]), ""), (None, None))[0])
         raw.cell(idx, 13, values[0])
         raw.cell(idx, 14, values[9])
         raw.cell(idx, 15, values[10])
     raw.column_dimensions["A"].hidden = False
-    for col in ("M", "N", "O"):
+    for col in ("J", "K", "L", "M", "N", "O"):
         raw.column_dimensions[col].hidden = True
     raw.column_dimensions["E"].width = 26
     raw.column_dimensions["H"].width = 40
+    raw.column_dimensions["I"].width = 36
     raw.freeze_panes = "C2"
-    raw.auto_filter.ref = f"A1:H{max(2, len(raw_rows) + 1)}"
+    raw.auto_filter.ref = f"A1:O{max(2, len(raw_rows) + 1)}"
+
+    labels_ws["A1"] = "Time by Jira label"
+    labels_ws["A1"].font = Font(name="Arial", size=16, bold=True, color=NAVY)
+    labels_ws["A2"] = ws["B2"].value
+    table_header(labels_ws, 4, ["Jira label", "Allocated (h)", "Notes"])
+    for idx, (label, value) in enumerate(label_rows, 5):
+        labels_ws.cell(idx, 1, label).data_type = "s"
+        labels_ws.cell(idx, 2, value).number_format = "0.00"
+        note_cell(labels_ws, idx, 3, notes.get(("label", label, ""), (None, None))[0])
+    for col, width in (("A", 44), ("B", 17), ("C", 40)):
+        labels_ws.column_dimensions[col].width = width
+    labels_ws.freeze_panes = "B5"
+    labels_ws.auto_filter.ref = f"A4:C{max(5, 4 + len(label_rows))}"
+    archive_notes(wb, notes)
     wb.calculation = CalcProperties(calcMode="auto", fullCalcOnLoad=True, forceFullCalc=True)
     temporary = workbook_path.with_name(workbook_path.stem + ".refreshing.xlsx")
     try:
@@ -509,7 +604,8 @@ def refresh(workbook_path: Path, projects, tasks, users, entries, jira_issues_li
     finally:
         temporary.unlink(missing_ok=True)
     return {"tasks": rows, "entries": raw_rows, "people": people_rows,
-            "person_tasks": person_task_rows, "projects": project_rows,
+            "person_tasks": person_task_rows, "projects": [(name, value) for name, value, _ in project_rows],
+            "labels": label_rows,
             "total_hours": total_hours, "billable_hours": sum(person_billable.values()),
             "estimates_not_set": sum(bool(row[9]) and row[2] is None and row[11] is None for row in rows),
             "unassigned_hours": sum(value for (pid, tid), value in hours.items() if not pid or not tid),
@@ -640,13 +736,20 @@ def write_pdf(model: dict, path: Path) -> None:
     for person, project, task, value in model["person_tasks"]:
         detail_rows.append([person, project, task, f"{value:,.2f}"])
     story.append(pdf_table(detail_rows, [188, 178, 290, 100], regular, bold, body))
+    story += [PageBreak(), Paragraph("Time by Jira label", title),
+              Paragraph(f"{model['start'].isoformat()} to {model['end'].isoformat()}", subtitle),
+              Spacer(1, 12)]
+    label_rows = [["Jira label", "Allocated (h)"]]
+    label_rows.extend([label, f"{value:,.2f}"] for label, value in model["labels"])
+    story.append(pdf_table(label_rows, [340, 110], regular, bold, body))
+
     def footer(canvas, document):
         canvas.saveState()
         canvas.setStrokeColor(colors.HexColor("#D5E4F0"))
         canvas.line(42, 28, page_width - 42, 28)
         canvas.setFont(regular, 8)
         canvas.setFillColor(colors.HexColor("#52677A"))
-        canvas.drawString(42, 17, "Source: Clockify time entries and Jira original estimates")
+        canvas.drawString(42, 17, "Source: Clockify time entries, Jira estimates and labels")
         canvas.drawRightString(page_width - 42, 17, f"Page {document.page}")
         canvas.restoreState()
 
