@@ -586,15 +586,18 @@ def refresh(workbook_path: Path, projects, tasks, users, entries, jira_issues_li
     labels_ws["A1"] = "Time by Jira label"
     labels_ws["A1"].font = Font(name="Arial", size=16, bold=True, color=NAVY)
     labels_ws["A2"] = ws["B2"].value
-    table_header(labels_ws, 4, ["Jira label", "Allocated (h)", "Notes"])
+    table_header(labels_ws, 4, ["Jira label", "Allocated (h)", "Notes", "Share of total"])
     for idx, (label, value) in enumerate(label_rows, 5):
         labels_ws.cell(idx, 1, label).data_type = "s"
         labels_ws.cell(idx, 2, value).number_format = "0.00"
         note_cell(labels_ws, idx, 3, notes.get(("label", label, ""), (None, None))[0])
-    for col, width in (("A", 44), ("B", 17), ("C", 40)):
+        share = labels_ws.cell(idx, 4, f'=IFERROR(B{idx}/Dashboard!$B$5,"n.a.")')
+        share.number_format = "0.0%"
+        share.alignment = Alignment(horizontal="right", vertical="center")
+    for col, width in (("A", 44), ("B", 17), ("C", 40), ("D", 18)):
         labels_ws.column_dimensions[col].width = width
     labels_ws.freeze_panes = "B5"
-    labels_ws.auto_filter.ref = f"A4:C{max(5, 4 + len(label_rows))}"
+    labels_ws.auto_filter.ref = f"A4:D{max(5, 4 + len(label_rows))}"
     archive_notes(wb, notes)
     wb.calculation = CalcProperties(calcMode="auto", fullCalcOnLoad=True, forceFullCalc=True)
     temporary = workbook_path.with_name(workbook_path.stem + ".refreshing.xlsx")
@@ -739,9 +742,12 @@ def write_pdf(model: dict, path: Path) -> None:
     story += [PageBreak(), Paragraph("Time by Jira label", title),
               Paragraph(f"{model['start'].isoformat()} to {model['end'].isoformat()}", subtitle),
               Spacer(1, 12)]
-    label_rows = [["Jira label", "Allocated (h)"]]
-    label_rows.extend([label, f"{value:,.2f}"] for label, value in model["labels"])
-    story.append(pdf_table(label_rows, [340, 110], regular, bold, body))
+    label_rows = [["Jira label", "Allocated (h)", "Share of total"]]
+    total_hours = model["total_hours"]
+    for label, value in model["labels"]:
+        share = f"{value / total_hours:.1%}" if total_hours else "n.a."
+        label_rows.append([label, f"{value:,.2f}", share])
+    story.append(pdf_table(label_rows, [340, 110, 110], regular, bold, body))
 
     def footer(canvas, document):
         canvas.saveState()

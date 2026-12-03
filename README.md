@@ -83,7 +83,7 @@ The workbook contains:
 
 - **Dashboard:** tasks, Jira original estimates and labels, tracked and remaining hours, match status, top contributor per task, and project totals.
 - **People:** tracked, billable, and non-billable time per person, plus task details.
-- **Jira Labels:** tracked time allocated equally across the labels on each matched issue. A two-hour task with two labels contributes one hour to each. Unmatched, ambiguous, and unlabeled time appears under **(No Jira label)**.
+- **Jira Labels:** tracked time allocated equally across the labels on each matched issue. A two-hour task with two labels contributes one hour to each. The share divides allocated hours by all tracked hours in the period, including time under **(No Jira label)**. Unmatched, ambiguous, and unlabeled time appears in that row.
 - **Time entries:** individual time entries, including dates and descriptions.
 
 The PDF summarizes projects, tasks, people, and Jira labels. Its task difference is **tracked hours minus Jira original estimate**: a positive number means an overrun. The PDF comparison always uses the Jira estimate, even when the workbook has a manual override.
